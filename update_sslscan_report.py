@@ -28,85 +28,228 @@ OWASP_TESTS = (
 )
 UPDATED_SUFFIX = "_已更新sslscan"
 EMBEDDED_PICTURES = etree.XPath(".//pic:pic[pic:blipFill/a:blip/@r:embed]", namespaces=nsmap)
-OWASP_CATEGORIES = dict(zip(OWASP_TESTS, (("TLS", "Cipher"), ("Certificate",), ("TLS",), ("Certificate",))))
+OWASP_NAMES = (
+    "測試網路通訊時資料加密情況",
+    "測試終端識別驗證",
+    "測試TLS設定",
+    "測試自定義憑證存儲和憑證固定",
+)
+
+
 def block_text(block):
     return " ".join("".join(node.text or "" for node in block.iter(qn("w:t"))).split())
 
 
-def mas_categories(label, text):
-    text = unicodedata.normalize("NFKC", text)
-    if label == "4.1.2.4.1":
-        if re.match(r"^(?:\(1\)\s*)?僅採用\s*TLS", text, re.I):
-            return ("TLS",)
-        if re.match(r"^\(2\)\s*行動應用程式.*RSA", text, re.I):
-            return ("Certificate",)
-        if re.match(r"^\(3\)\s*行動應用程式.*(?:AES|ChaCha20)", text, re.I):
-            return ("Cipher",)
-    elif label == "4.1.4.2.2" and re.match(r"^(?:\(1\)\s*)?憑證未被註銷且於有效期間內", text):
-        return ("Certificate",)
-    elif label == "4.1.4.2.3" and text.startswith("系統使用之憑證"):
-        return ("Certificate",)
-    return ()
+def normalize(text):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).lower()
 
 
-def starts_pinning_item(text):
-    return re.match(r"^\(2\)\s*行動應用程式.*憑證綁定", unicodedata.normalize("NFKC", text))
+NUMBER = r"(?:\([1-9]\)|[1-9][.、])"
+INSURANCE = "憑證驗證機制"
 
 
-def split_mas_evidence(blocks):
-    """Separate numbered evidence items that Word stores in one paragraph."""
-    for label, block in blocks:
-        if label not in {"4.1.2.4.1", "4.1.4.2.2"}:
+def description(text):
+    text = re.sub(r"^檢測說明:", "", normalize(text))
+    return re.sub("^" + NUMBER, "", text)
+
+
+def classify(text):
+    """Match a finding, never a keyword buried in a recommendation."""
+    t = description(text)
+    if re.match(r"(?:建議|修補|風險|不適用|n/?a)", t) or "憑證綁定" in t:
+        return None
+    if re.match(r"(?:行動應用程式)?(?:未?僅?採用|支援|通訊協定低於)tls1\.\d", t):
+        return "TLS"
+    if re.match(r"使用(?:rc4|3des)|未使用(?:rc4|3des)", t) and "加密器" in t:
+        return "Cipher"
+    if re.match(r"行動應用程式.*金鑰有效長度", t):
+        if "rsa" in t or "橢圓曲線" in t or "ecc" in t:
+            return "Certificate"
+        if "aes" in t or "chacha20" in t:
+            return "Cipher"
+    if re.match(r"憑證(?:未|已)?被註銷|系統使用之憑證|伺服器憑證.*第三方機構", t):
+        return "Certificate"
+    return None
+
+
+def split_items(paragraph):
+    """Split only at item boundaries, including drawings before the next title."""
+    cursor = paragraph
+    pending_break = None
+    has_picture = False
+    for run in list(paragraph):
+        if run.tag != qn("w:r"):
             continue
-        text = block_text(block)
-        starts_with_evidence = bool(mas_categories(label, text))
-        leading_pinning_picture = label == "4.1.4.2.2" and starts_pinning_item(text)
-        if not (starts_with_evidence or leading_pinning_picture):
-            continue
-        properties = block.find(qn("w:pPr"))
-        cursor = block
-        children = [child for child in block if child is not properties]
-        for index, child in enumerate(children[1:], 1):
-            start = unicodedata.normalize("NFKC", block_text(child))
-            if not start.startswith("("):
-                continue
-            remainder = "".join(block_text(item) for item in children[index:])
-            if not re.match(r"^\([23]\)", unicodedata.normalize("NFKC", remainder)):
-                continue
-            if leading_pinning_picture:
-                # Some reports store the last certificate image before the
-                # first text run of the pinning paragraph.
-                if not starts_pinning_item(remainder) or not any(
-                    EMBEDDED_PICTURES(item) for item in children[:index]
+        for child in list(run):
+            if child.tag == qn("w:drawing"):
+                has_picture = True
+                pending_break = None
+            elif child.tag == qn("w:br") and not child.get(qn("w:type")):
+                pending_break = child
+            elif child.tag == qn("w:t") and (child.text or "").strip():
+                if (
+                    pending_break is None
+                    and not has_picture
+                    and not re.match(r"^\([2-9]", normalize(child.text))
                 ):
                     continue
-            elif not (mas_categories(label, remainder) or (
-                label == "4.1.4.2.2" and starts_pinning_item(remainder)
-            )):
+                tail = normalize(
+                    "".join(child.xpath("self::w:t/text() | following-sibling::w:t/text()"))
+                    + "".join(block_text(r) for r in run.itersiblings())
+                )
+                preceding = any(block_text(r) for r in run.itersiblings(preceding=True))
+                if has_picture or (re.match(NUMBER, tail) and (pending_break is not None or preceding)):
+                    new = OxmlElement("w:p")
+                    props = cursor.find(qn("w:pPr"))
+                    if props is not None:
+                        new.append(deepcopy(props))
+                    cursor.addnext(new)
+                    after = list(run.itersiblings())
+                    right = OxmlElement("w:r")
+                    if run.rPr is not None:
+                        right.append(deepcopy(run.rPr))
+                    right.extend(list(run)[run.index(child) :])
+                    new.append(right)
+                    new.extend(after)
+                    if pending_break is not None:
+                        pending_break.getparent().remove(pending_break)
+                    yield new
+                    cursor = new
+                    run = right
+                    has_picture = False
+                pending_break = None
+
+
+def scoped_points(label, paragraphs):
+    candidates = []
+    for paragraph in paragraphs:
+        candidates.append(paragraph)
+        text = block_text(paragraph)
+        if (
+            text
+            and not is_picture_caption(text)
+            and (classify(text) or re.search(NUMBER, normalize(text)) or "憑證綁定" in text)
+        ):
+            candidates.extend(split_items(paragraph))
+    in_repair = False
+    for i, paragraph in enumerate(candidates):
+        raw = normalize(block_text(paragraph))
+        if raw.startswith(("建議修補方式", "修補建議", "風險說明")):
+            in_repair = True
+            continue
+        if raw.startswith(("檢測說明", "檢測紀錄")) or re.match(NUMBER, raw):
+            in_repair = False
+        if in_repair:
+            continue
+        t = description(raw)
+        kind = classify(raw)
+        if not kind:
+            continue
+        if label == "M10" and not (
+            kind == "Certificate" and t.startswith("行動應用程式") and "金鑰有效長度" in t
+        ):
+            continue
+        if label == "4.1.2.4.1" and kind != "TLS" and not t.startswith("行動應用程式"):
+            continue
+        if label == "M5" and not (
+            t.startswith(("伺服器憑證", "使用rc4", "未使用rc4", "使用3des", "未使用3des")) or kind == "TLS"
+        ):
+            continue
+        if label in (INSURANCE, "4.1.4.2.2", OWASP_NAMES[1], OWASP_NAMES[3]):
+            if not t.startswith("憑證") or kind != "Certificate":
                 continue
-            paragraph = OxmlElement("w:p")
-            if properties is not None:
-                paragraph.append(deepcopy(properties))
-            cursor.addnext(paragraph)
-            paragraph.extend(children[index:])
-            cursor = paragraph
+        if label == "4.1.4.2.3" and not t.startswith("系統使用之憑證"):
+            continue
+        if label == OWASP_NAMES[2] and kind != "TLS":
+            continue
+        anchor = paragraph
+        if not EMBEDDED_PICTURES(anchor):
+            for following in candidates[i + 1 :]:
+                text = normalize(block_text(following))
+                if text.startswith(("建議修補方式", "修補建議")):
+                    anchor = following
+                    if text.rstrip(":") in ("建議修補方式", "修補建議"):
+                        detail = following.getnext()
+                        if detail is not None and detail.tag == qn("w:p"):
+                            line = normalize(block_text(detail))
+                            if line.startswith(("僅採用", "建議", "請", "應採用", "使用")):
+                                anchor = detail
+                    break
+                if text or EMBEDDED_PICTURES(following):
+                    break
+        names = [name for p in evidence_paragraphs(anchor, set()) for name in p.xpath(".//pic:cNvPr/@name")]
+        if any(name.startswith("sslscan:") and not name.startswith(f"sslscan:{kind}:") for name in names):
+            print(f"  略過 {label} {kind}：同一圖區包含其他類別的圖片")
+            continue
+        yield label, anchor, (kind,)
 
 
-def report_blocks(document):
+def report_points(document):
+    body = document.element.body
     section = None
-    for block in document.element.body:
-        text = block_text(block)
+    groups = []
+    for block in body:
+        text = normalize(block_text(block))
+        mobile = re.match(r"^(m\d+):", text)
+        if mobile and block.tag in (qn("w:p"), qn("w:tbl")):
+            section = mobile[1].upper()
+            groups.append((section, []))
+            continue
         if block.tag == qn("w:p"):
             heading = re.match(r"^(4\.\d+\.\d+\.\d+\.\d+)(?![\d.])", text)
-            if heading:
-                section = heading[1]
-            if section in MAS_SECTIONS:
-                yield section, block
-        elif block.tag == qn("w:tbl") and text.startswith(("MASVS-NETWORK-1", "MASVS-NETWORK-2")):
-            for test in OWASP_TESTS:
-                if test in text:
-                    yield test, block
-                    break
+            if heading or text == INSURANCE:
+                section = heading[1] if heading else text
+                groups.append((section, []))
+            elif section in MAS_SECTIONS or section in (INSURANCE, "M5", "M10"):
+                groups[-1][1].append(block)
+            continue
+        if block.tag != qn("w:tbl"):
+            continue
+        if text.startswith(("idmobiletop10", "項次不符合項目", "檢測項目檢測結果")):
+            continue
+        if text == INSURANCE:
+            section = INSURANCE
+            groups.append((section, []))
+            continue
+        cells = block.xpath("./w:tr/w:tc")
+        if text.startswith(("masvs-network-1", "masvs-network-2")):
+            tests = [
+                name
+                for name, english in zip(OWASP_NAMES, OWASP_TESTS)
+                if normalize(name) in text or normalize(english) in text.replace("identity", "identify")
+            ]
+            cells = [c for c in cells if normalize(block_text(c)).startswith("檢測說明:")]
+            if len(tests) == len(cells) == 1:
+                groups.append((tests[0], cells[0].xpath("./w:p")))
+            else:
+                print("  略過無法唯一定位的 MASVS 網路測試表格")
+            continue
+        for cell in cells:
+            content = normalize(block_text(cell))
+            paragraphs = cell.xpath("./w:p")
+            if section in ("M5", "M10") and (len(cells) == 1 or content.startswith("檢測說明:")):
+                if section != "M10" or "金鑰有效長度" in content:
+                    groups.append((section, paragraphs))
+            elif len(cells) == 1 and "伺服器憑證" in content and "加密器" in content and "tls1." in content:
+                groups.append(("M5", paragraphs))
+            elif "註銷" in content and (
+                "憑證驗證機制" in text
+                or section == INSURANCE
+                or "app使用憑證綁定" in content
+                or "app未實作憑證綁定" in content
+            ):
+                groups.append((INSURANCE, paragraphs))
+            elif section in MAS_SECTIONS and content.startswith("檢測說明:"):
+                groups.append((section, paragraphs))
+    found = {}
+    for label, paragraphs in groups:
+        for point in scoped_points(label, paragraphs):
+            found.setdefault((label, point[2]), []).append(point)
+    for (label, kinds), matches in found.items():
+        if len(matches) == 1:
+            yield matches[0]
+        else:
+            print(f"  略過 {label} {kinds[0]}：找到多個可能位置，保留原圖")
 
 
 def mark_picture(picture, domain, category):
@@ -182,7 +325,11 @@ def picture_format(picture):
     container = picture.xpath("ancestor::wp:inline | ancestor::wp:anchor")[0]
     run = picture.xpath("ancestor::w:r")[0]
     paragraph = picture.xpath("ancestor::w:p")[0]
-    return int(container.xpath("./wp:extent")[0].get("cx")), paragraph.find(qn("w:pPr")), run.find(qn("w:rPr"))
+    return (
+        int(container.xpath("./wp:extent")[0].get("cx")),
+        paragraph.find(qn("w:pPr")),
+        run.find(qn("w:rPr")),
+    )
 
 
 def remove_picture(picture, anchors):
@@ -201,25 +348,14 @@ def remove_picture(picture, anchors):
             paragraph.remove(previous)
     if paragraph not in anchors and not block_text(paragraph):
         # Keep paragraphs containing other evidence or layout controls.
-        if all(node.tag in {qn("w:pPr"), qn("w:r"), qn("w:rPr"), qn("w:br")}
-               and node.get(qn("w:type")) not in {"page", "column"}
-               for child in paragraph if child.tag != qn("w:pPr") for node in child.iter()):
+        if all(
+            node.tag in {qn("w:pPr"), qn("w:r"), qn("w:rPr"), qn("w:br")}
+            and node.get(qn("w:type")) not in {"page", "column"}
+            for child in paragraph
+            if child.tag != qn("w:pPr")
+            for node in child.iter()
+        ):
             paragraph.getparent().remove(paragraph)
-
-
-def insertion_points(blocks):
-    for label, block in blocks:
-        text = block_text(block)
-        categories = mas_categories(label, text)
-        if categories:
-            yield label, block, categories
-        elif label in OWASP_CATEGORIES:
-            cells = [
-                cell for cell in block.xpath("./w:tr/w:tc")
-                if re.match(r"^檢測說明\s*[：:]", block_text(cell))
-            ]
-            if len(cells) == 1:
-                yield label, cells[0], OWASP_CATEGORIES[label]
 
 
 def is_picture_caption(text):
@@ -227,10 +363,6 @@ def is_picture_caption(text):
 
 
 def evidence_paragraphs(anchor, anchors):
-    if anchor.tag == qn("w:tc"):
-        yield from anchor.xpath(".//w:p")
-        return
-
     paragraph = anchor
     while paragraph is not None:
         yield paragraph
@@ -284,24 +416,14 @@ def is_blank_paragraph(paragraph):
 
 
 def prepare_evidence_spacing(document, anchor, anchors):
-    if anchor.tag == qn("w:tc"):
-        paragraphs = _Cell(anchor, document).paragraphs
-        if not paragraphs:
-            return
-        for candidate in reversed(paragraphs[1:]):
-            if not is_blank_paragraph(candidate._p):
-                break
-            anchor.remove(candidate._p)
-        paragraph = _Cell(anchor, document).paragraphs[-1]
-    else:
-        paragraph = Paragraph(anchor, document)
-        following = anchor.getnext()
-        while following is not None and following not in anchors and following.tag == qn("w:p"):
-            if not is_blank_paragraph(following):
-                break
-            successor = following.getnext()
-            following.getparent().remove(following)
-            following = successor
+    paragraph = Paragraph(anchor, document)
+    following = anchor.getnext()
+    while following is not None and following not in anchors and following.tag == qn("w:p"):
+        if not is_blank_paragraph(following):
+            break
+        successor = following.getnext()
+        following.getparent().remove(following)
+        following = successor
     trim_trailing_whitespace(paragraph._p)
     paragraph.add_run().add_break()
 
@@ -310,15 +432,13 @@ def append_picture(document, anchor, path, domain, category, template):
     section = document.sections[0]
     max_width = section.page_width - section.left_margin - section.right_margin
     max_height = section.page_height - section.top_margin - section.bottom_margin - Inches(1)
-    if anchor.tag == qn("w:tc"):
-        cell = _Cell(anchor, document)
-        paragraph = cell.add_paragraph()
+    if anchor.getparent().tag == qn("w:tc"):
+        cell = _Cell(anchor.getparent(), document)
         if cell.width:
             max_width = min(max_width, cell.width - Inches(0.2))
-    else:
-        element = OxmlElement("w:p")
-        anchor.addnext(element)
-        paragraph = Paragraph(element, document)
+    element = OxmlElement("w:p")
+    anchor.addnext(element)
+    paragraph = Paragraph(element, document)
     stream = picture_stream(path, category)
     with Image.open(stream) as image:
         width, height = image.size
@@ -344,13 +464,16 @@ def append_picture(document, anchor, path, domain, category, template):
 
 def update_report(source, image_dir, apply, domains=()):
     document = Document(source)
-    blocks = list(report_blocks(document))
-    if not blocks:
-        print(f"未找到支援的報告章節：{source.name}")
+    version = r"mas(?:標準)?[-_v.]*3\.2(?!\d)"
+    if re.search(version, normalize(source.stem)) or any(
+        re.search(version, normalize(p.text)) for p in document.paragraphs[:20]
+    ):
+        print(f"略過已棄用的 MAS 3.2：{source.name}")
         return None
-    split_mas_evidence(blocks)
-    blocks = list(report_blocks(document))
-
+    points = list(report_points(document))
+    if not points:
+        print(f"未找到可唯一定位的檢測說明：{source.name}")
+        return None
     print(f"報告：{source.name}")
     images = {}
     for category in CATEGORIES:
@@ -358,7 +481,6 @@ def update_report(source, image_dir, apply, domains=()):
         for path in sorted((image_dir / category).glob(f"*{suffix}")):
             domain = path.name.removesuffix(suffix)
             images[domain, category] = path
-    points = list(insertion_points(blocks))
     anchors = {anchor for _, anchor, _ in points}
     selected = {key: path for key, path in images.items() if not domains or key[0] in domains}
     output_categories = {category for _, category in selected}
@@ -371,9 +493,6 @@ def update_report(source, image_dir, apply, domains=()):
         active = output_categories.intersection(categories)
         if not active:
             continue
-        if anchor.tag == qn("w:tc") and active != set(categories):
-            print(f"  保留 {label}：目前輸出缺少此共用欄位的部分圖片類別")
-            continue
         for picture in list(evidence_pictures(anchor, anchors)):
             for category in active:
                 templates.setdefault((label, category), picture_format(picture))
@@ -385,22 +504,15 @@ def update_report(source, image_dir, apply, domains=()):
             remove_old_captions(anchor, anchors)
             prepare_evidence_spacing(document, anchor, anchors)
 
-    pasted = set()
     for label, anchor, categories in points:
         cursor = anchor
         for (domain, category), path in selected.items():
-            placement = (label, domain, category)
-            if category not in categories or placement in pasted or (
-                anchor.tag == qn("w:tc") and not set(categories) <= output_categories
-            ):
+            if category not in categories:
                 continue
             print(f"  {'重貼' if apply else '預計重貼'} {label}：{path.name}")
             if apply:
                 template = templates.get((label, category))
-                paragraph = append_picture(document, cursor, path, domain, category, template)
-                if anchor.tag != qn("w:tc"):
-                    cursor = paragraph
-            pasted.add(placement)
+                cursor = append_picture(document, cursor, path, domain, category, template)
             added += 1
 
     if apply and added:
@@ -430,8 +542,10 @@ def main():
     parser.add_argument("--apply", action="store_true", help="另存更新後的副本，預設只預覽")
     args = parser.parse_args()
     reports = args.reports or sorted(
-        path for path in Path.cwd().glob("*.docx")
-        if path.is_file() and not path.name.startswith("~$")
+        path
+        for path in Path.cwd().glob("*.docx")
+        if path.is_file()
+        and not path.name.startswith("~$")
         and not re.search(rf"{UPDATED_SUFFIX}(?:_\d+)?$", path.stem)
     )
     if not reports:
