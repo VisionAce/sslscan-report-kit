@@ -40,9 +40,9 @@ python sslscan_screenshot.py project-domains.txt --excel "稽核範本.xlsx"
 
 | 輸出位置 | 內容 |
 | --- | --- |
-| `output/TLS/` | `<網域>_TLS.png` |
-| `output/Certificate/` | `<網域>_Certificate.png` |
-| `output/Cipher/` | `<網域>_Cipher.png` |
+| `output/TLS/` | `01-網域_TLS.png` |
+| `output/Certificate/` | `01-網域_Certificate.png` |
+| `output/Cipher/` | `01-網域_Cipher.png` |
 | `output/*_已完成貼圖.xlsx` | Excel 稽核報表 |
 | `output/failed_audit_report.txt` | 有未通過項目或掃描異常時產出的摘要 |
 
@@ -83,3 +83,5 @@ MAS 3.2 已棄用。檔名或正文前 20 段標示 MAS 3.2 時會略過。沒�
 ```powershell
 python update_sslscan_report.py "報告.docx" --image-dir "output" --domain example.com --domain api.example.com --apply
 ```
+
+序號依掃描輸入順序從 01 開始，預設使用 domains.txt，忽略空行與註解。Word 依 output/scan_images.txt 讀取本次圖片，重新排序後請重新掃描。所有協議均為 disabled 時會列入無法連線，並保留原始輸出截圖。

@@ -245,8 +245,14 @@ def parse_sections(raw_output: str) -> dict[str, list[str]]:
 
 def detect_connection_error(raw_output: str, sections: dict[str, list[str]]) -> str | None:
     """檢查是否因 DNS 解析失敗、拒絕連線或防火牆阻擋而未取得任何掃描結果"""
-    if sections["TLS"] or sections["Cipher"] or sections["Certificate"]:
+    states = re.findall(
+        r"^\s*(?:SSL|TLS)v?[\d.]+\s+(enabled|disabled?)\b",
+        strip_ansi("\n".join(sections["TLS"])), re.I | re.M,
+    )
+    if any(state.lower() == "enabled" for state in states):
         return None
+    if states:
+        return "所有 SSL/TLS 協議均為 disabled，無法建立 TLS 連線"
 
     clean_lines = [strip_ansi(line).strip() for line in raw_output.splitlines() if strip_ansi(line).strip()]
     error_keywords = (
@@ -555,7 +561,7 @@ def insert_all_domains_to_excel(
         return
 
     if not all_domain_images:
-        print("\n[!] 沒有成功連線並取得截圖的網域，略過 Excel 貼圖步驟。")
+        print("\n[!] 本次沒有可貼入的截圖，略過 Excel 貼圖步驟。")
         return
 
     keywords = {
@@ -610,7 +616,7 @@ def insert_all_domains_to_excel(
         base_name = template_path.stem if template_path else "SSL_AuditReport"
         output_excel = (OUTPUT_ROOT / f"{base_name}_已完成貼圖.xlsx").resolve()
         wb.save(output_excel)
-        print(f"\n[+] 已將成功掃描的 {len(all_domain_images)} 個網域截圖無重疊貼入同列，檔案位置:\n    {output_excel}")
+        print(f"\n[+] 已將本次產生的 {len(all_domain_images)} 個網域截圖無重疊貼入同列，檔案位置:\n    {output_excel}")
 
     except Exception as e:
         print(f"\n[X] 產出 Excel 時發生錯誤: {e}")
@@ -666,7 +672,9 @@ def main():
     audit_failures = {}
     all_domain_images: list[tuple[str, dict[str, Path]]] = []
 
-    for domain in domains:
+    manifest = OUTPUT_ROOT / "scan_images.txt"
+    manifest.write_text("", encoding="utf-8")
+    for index, domain in enumerate(domains, 1):
         print(f"\n[*] 正在掃描並檢測: {domain} ...")
         try:
             timeout_sec = SCAN_TIMEOUT_BY_DOMAIN.get(domain, SCAN_TIMEOUT_SEC)
@@ -675,11 +683,15 @@ def main():
 
             conn_err = detect_connection_error(raw_output, parsed_sections)
             if conn_err:
-                print(f"    [X] 無法連線，略過截圖與 Excel 貼圖: {conn_err}")
-                audit_failures[domain] = [f"[(0) 連線失敗] {conn_err}"]
-                continue
-
-            failed_reasons = audit_security_criteria(domain, parsed_sections)
+                print(f"    [X] 無法連線: {conn_err}")
+                audit_failures[domain] = [f"[(0) 無法連線] {conn_err}"]
+                parsed_sections = {
+                    category: [f"{domain} - TLS connection failed", *raw_output.splitlines()]
+                    for category in CATEGORIES
+                }
+                failed_reasons = []
+            else:
+                failed_reasons = audit_security_criteria(domain, parsed_sections)
             if failed_reasons:
                 audit_failures[domain] = failed_reasons
                 print(f"    [!] 警告: 發現 {len(failed_reasons)} 項未通過稽核標準")
@@ -688,22 +700,24 @@ def main():
             domain_img_paths = {}
 
             for category in CATEGORIES:
-                img_path = OUTPUT_ROOT / category / f"{safe_name}_{category}.png"
+                img_path = OUTPUT_ROOT / category / f"{index:02d}-{safe_name}_{category}.png"
                 render_lines_to_image(parsed_sections[category], img_path)
                 domain_img_paths[category] = img_path
 
+            with manifest.open("a", encoding="utf-8") as listing:
+                listing.write(f"{index:02d}-{safe_name}" + "\n")
             all_domain_images.append((domain, domain_img_paths))
 
         except TimeoutError as te:
             print(f"    [X] 掃描逾時，略過截圖與 Excel 貼圖: {te}")
             tcp_status = diagnose_tcp_connection(domain)
             print(f"    [*] TCP 診斷: {tcp_status}")
-            audit_failures[domain] = [f"[(0) 掃描逾時] {te}", f"[TCP 診斷] {tcp_status}"]
+            audit_failures[domain] = [f"[(0) 無法確認連線，掃描逾時] {te}", f"[TCP 診斷] {tcp_status}"]
         except Exception as e:
             print(f"    [X] 處理 {domain} 時發生異常: {e}")
             audit_failures[domain] = [f"[(0) 執行異常] {e}"]
 
-    print("\n[*] 正在將成功掃描的網域截圖貼入 Excel 素材同列...")
+    print("\n[*] 正在將本次掃描的網域截圖貼入 Excel 素材同列...")
     insert_all_domains_to_excel(all_domain_images, template_path)
 
     report_path = (OUTPUT_ROOT / "failed_audit_report.txt").resolve()

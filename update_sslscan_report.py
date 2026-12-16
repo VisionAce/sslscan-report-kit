@@ -462,6 +462,41 @@ def append_picture(document, anchor, path, domain, category, template):
     return paragraph._p
 
 
+def ordered_images(image_dir, domains=()):
+    manifest = image_dir / "scan_images.txt"
+    names = (manifest.read_text(encoding="utf-8").splitlines() if manifest.exists() else
+             {p.name.removesuffix(f"_{cat}.png") for cat in CATEGORIES for p in (image_dir / cat).glob(f"*_{cat}.png")})
+    numbered = []
+    for name in names:
+        match = re.fullmatch(r"(\d+)-([\w.-]+)", name)
+        if match:
+            numbered.append((int(match[1]), match[2], name))
+    if manifest.exists() or numbered:
+        for _, domain, name in sorted(numbered):
+            if domains and domain not in domains:
+                continue
+            for category in CATEGORIES:
+                path = image_dir / category / f"{name}_{category}.png"
+                if path.is_file():
+                    yield domain, category, path
+        return
+
+    # Older runs have no sequence numbers.
+    source = Path("domains.txt")
+    order = [sanitize_filename(line.strip()) for line in source.read_text(
+        encoding="utf-8-sig").splitlines() if line.strip() and not line.lstrip().startswith("#")] if source.exists() else []
+    legacy = {}
+    for category in CATEGORIES:
+        suffix = f"_{category}.png"
+        for path in sorted((image_dir / category).glob(f"*{suffix}")):
+            domain = path.name.removesuffix(suffix)
+            legacy.setdefault(domain, []).append((category, path))
+    for domain in dict.fromkeys(order or sorted(legacy)):
+        if not domains or domain in domains:
+            for category, path in legacy.get(domain, []):
+                yield domain, category, path
+
+
 def update_report(source, image_dir, apply, domains=()):
     document = Document(source)
     version = r"mas(?:標準)?[-_v.]*3\.2(?!\d)"
@@ -475,15 +510,9 @@ def update_report(source, image_dir, apply, domains=()):
         print(f"未找到可唯一定位的檢測說明：{source.name}")
         return None
     print(f"報告：{source.name}")
-    images = {}
-    for category in CATEGORIES:
-        suffix = f"_{category}.png"
-        for path in sorted((image_dir / category).glob(f"*{suffix}")):
-            domain = path.name.removesuffix(suffix)
-            images[domain, category] = path
     anchors = {anchor for _, anchor, _ in points}
-    selected = {key: path for key, path in images.items() if not domains or key[0] in domains}
-    output_categories = {category for _, category in selected}
+    selected = list(ordered_images(image_dir, domains))
+    output_categories = {category for _, category, _ in selected}
     templates = {}
     removed = 0
     added = 0
@@ -506,7 +535,7 @@ def update_report(source, image_dir, apply, domains=()):
 
     for label, anchor, categories in points:
         cursor = anchor
-        for (domain, category), path in selected.items():
+        for domain, category, path in selected:
             if category not in categories:
                 continue
             print(f"  {'重貼' if apply else '預計重貼'} {label}：{path.name}")
