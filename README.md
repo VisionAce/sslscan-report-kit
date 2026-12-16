@@ -38,6 +38,10 @@ python sslscan_screenshot.py example.com api.example.com
 python sslscan_screenshot.py project-domains.txt --excel "稽核範本.xlsx"
 ```
 
+未指定 `--excel` 時，程式會搜尋執行指令所在資料夾的 `.xlsx` 和 `.xlsm`，略過 `~$` 暫存檔。只有一份可用範本時會自動使用，多份檔案從編號 4 開始列出供選擇。
+
+沒有檔案、指定路徑無效或範本無法使用時，輸入 1 開啟選檔視窗、2 輸入路徑、3 建立新報表或 0 退出。取消選檔會回到選單。範本至少要有一格文字為「TLS」、「加密器」或「憑證」，缺少的類別會略過。輸出一律為 `.xlsx`，不保留巨集。
+
 | 輸出位置 | 內容 |
 | --- | --- |
 | `output/TLS/` | `01-網域_TLS.png` |

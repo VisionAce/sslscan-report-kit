@@ -471,29 +471,113 @@ def sanitize_filename(domain: str) -> str:
     return cleaned or "unknown_domain"
 
 
+EXCEL_LABELS = {"TLS": "TLS", "Cipher": "加密器", "Certificate": "憑證"}
+
+
+def excel_anchors(sheet):
+    anchors = {}
+    for row in sheet.iter_rows():
+        for cell in row:
+            if isinstance(cell.value, str):
+                label = cell.value.strip().upper()
+                for category, keyword in EXCEL_LABELS.items():
+                    if label == keyword:
+                        anchors.setdefault(category, (cell.row, cell.column))
+                if len(anchors) == len(EXCEL_LABELS):
+                    return anchors
+    return anchors
+
+
+def valid_excel_template(path: Path) -> bool:
+    try:
+        if path.suffix.lower() not in (".xlsx", ".xlsm") or not path.is_file():
+            print(f"[!] 找不到檔案或格式不支援: {path}")
+            return False
+        wb = openpyxl.load_workbook(path, read_only=True)
+        try:
+            found = {cat for sheet in wb.worksheets for cat in excel_anchors(sheet)}
+        finally:
+            wb.close()
+    except Exception as exc:
+        print(f"[!] 無法讀取 {path}: {exc}")
+        return False
+    if not found:
+        print(f"[!] {path.name} 找不到 TLS、加密器或憑證標籤。")
+        return False
+    missing = [label for cat, label in EXCEL_LABELS.items() if cat not in found]
+    if missing:
+        print(f"[!] {path.name} 缺少 {'、'.join(missing)}，只會貼入已有標籤的圖片。")
+    return True
+
+
+def browse_excel():
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            return filedialog.askopenfilename(
+                parent=root, title="選擇 Excel 範本",
+                filetypes=[("Excel", "*.xlsx *.xlsm")],
+            )
+        finally:
+            root.destroy()
+    except Exception as exc:
+        print(f"[!] 無法開啟選檔視窗，請改用手動輸入路徑: {exc}")
+        return ""
+
+
 def resolve_excel_template(specified_excel: str | None) -> Path | None:
-    if specified_excel:
-        target = Path(specified_excel).expanduser()
-        if not target.exists():
-            print(f"[X] 找不到指定的 Excel 檔案: {target.resolve()}")
-            sys.exit(1)
-        print(f"[*] 使用指令指定的 Excel 檔案: {target.resolve()}")
-        return target
+    if not EXCEL_SUPPORT:
+        return None
+    candidates = []
+    if not specified_excel:
+        candidates = sorted(
+            p for p in Path.cwd().iterdir()
+            if p.is_file() and p.suffix.lower() in (".xlsx", ".xlsm")
+            and not p.name.startswith("~$")
+        )
+        if len(candidates) == 1:
+            specified_excel = str(candidates.pop())
+        elif not candidates:
+            print("[*] 當前資料夾沒有 Excel 範本。")
 
-    excel_files = sorted(
-        f for f in Path(".").glob("*.xlsx")
-        if f.is_file() and not f.name.startswith("~$")
-    )
-    if excel_files:
-        chosen = excel_files[0]
-        if len(excel_files) > 1:
-            print(f"[*] 當前資料夾有多個 Excel 檔，自動選取第一個: {chosen.name}")
-        else:
-            print(f"[*] 自動讀取當前資料夾的 Excel 檔案: {chosen.name}")
-        return chosen
+    raw = specified_excel
+    try:
+        while True:
+            if raw:
+                try:
+                    target = Path(raw.strip().strip("\"'")).expanduser().resolve()
+                    if valid_excel_template(target):
+                        print(f"[*] 使用 Excel 範本: {target}")
+                        return target
+                except (OSError, RuntimeError, ValueError) as exc:
+                    print(f"[!] 路徑無效: {exc}")
+                raw = None
 
-    print("[*] 當前資料夾未發現 .xlsx 檔案，將自動建立全新 Excel 報表格式。")
-    return None
+            print("\n[1] 開啟檔案選擇視窗\n[2] 手動輸入 Excel 路徑"
+                  "\n[3] 建立全新 Excel 報表\n[0] 結束程式")
+            choices = {str(i): str(p) for i, p in enumerate(candidates, 4)}
+            for number, path in choices.items():
+                print(f"[{number}] {Path(path).name}")
+            choice = input("請輸入選項：").strip()
+            if choice == "0":
+                raise SystemExit(0)
+            if choice == "1":
+                raw = browse_excel()
+            elif choice == "2":
+                raw = input("請輸入 Excel 路徑（直接按 Enter 返回）：")
+            elif choice == "3":
+                print("[*] 將建立全新 Excel 報表。")
+                return None
+            elif choice in choices:
+                raw = choices[choice]
+            else:
+                print("[!] 請輸入選單中的編號。")
+    except (EOFError, KeyboardInterrupt):
+        print("\n已取消選擇，結束程式。")
+        raise SystemExit(1) from None
 
 
 def get_conservative_col_width_px(ws, col_idx: int) -> float:
@@ -564,12 +648,7 @@ def insert_all_domains_to_excel(
         print("\n[!] 本次沒有可貼入的截圖，略過 Excel 貼圖步驟。")
         return
 
-    keywords = {
-        "TLS": "TLS",
-        "Cipher": "加密器",
-        "Certificate": "憑證",
-    }
-
+    keywords = EXCEL_LABELS
     try:
         if template_path and template_path.exists():
             wb = openpyxl.load_workbook(template_path)
@@ -585,15 +664,7 @@ def insert_all_domains_to_excel(
         inserted_categories = set()
 
         for sheet in wb.worksheets:
-            category_anchors: dict[str, tuple[int, int]] = {}
-            for row in sheet.iter_rows():
-                for cell in row:
-                    if isinstance(cell.value, str) and not cell.value.startswith("="):
-                        val = cell.value.strip().upper()
-                        for cat, kw in keywords.items():
-                            if val == kw.upper() and cat not in category_anchors:
-                                category_anchors[cat] = (cell.row, cell.column)
-
+            category_anchors = excel_anchors(sheet)
             for cat, (header_row, header_col) in category_anchors.items():
                 domain_img_list = [
                     (domain, img_map[cat])
