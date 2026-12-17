@@ -297,6 +297,8 @@ def add_caption(paragraph, text, run_properties):
     run = paragraph.add_run(text)
     if run_properties is not None:
         run._r.insert(0, deepcopy(run_properties))
+    run.bold = False
+    run.font.cs_bold = False
     run.add_break()
     format_picture_paragraph(paragraph)
 
@@ -379,6 +381,62 @@ def evidence_pictures(anchor, anchors):
         yield from EMBEDDED_PICTURES(paragraph)
 
 
+def picture_id(picture):
+    return picture.find("pic:blipFill/a:blip", nsmap).get(qn("r:embed"))
+
+
+def duplicate_tls_pictures(anchor, anchors, tls_ids):
+    # Some OWASP tables group both sets of evidence after the ZAP description.
+    if anchor.getparent().tag != qn("w:tc"):
+        return
+    for paragraph in anchor.itersiblings():
+        if paragraph in anchors or paragraph.tag != qn("w:p"):
+            break
+        text = block_text(paragraph)
+        if text and not is_picture_caption(text):
+            if "ZAP" in text.upper():
+                for picture in evidence_pictures(paragraph, anchors):
+                    if picture_id(picture) in tls_ids:
+                        yield picture
+            break
+
+
+def legacy_certificates(document, anchor, anchors):
+    # Older OWASP cells group terminal captures before proxy and phone evidence.
+    if anchor.getparent().tag != qn("w:tc"):
+        return
+    for paragraph in anchor.itersiblings():
+        if paragraph in anchors or paragraph.tag != qn("w:p"):
+            return
+        text = block_text(paragraph)
+        if not text or is_picture_caption(text):
+            continue
+        if "憑證綁定" not in text and "certificate pinning" not in text.lower():
+            return
+        for picture in evidence_pictures(paragraph, anchors):
+            data = document.part.related_parts[picture_id(picture)].blob
+            try:
+                with Image.open(BytesIO(data)) as image:
+                    if image.width <= image.height:
+                        return
+                    rgb = image.convert("RGB")
+            except OSError:
+                return
+            # Require a cyan heading on black and green validity dates below.
+            w, h = rgb.size
+            header = rgb.crop((0, 0, w // 2, h // 6))
+            colors = header.getcolors(65536)
+            if not colors or sum(n for n, pixel in colors if max(pixel) < 50) < header.width * header.height * 0.7:
+                return
+            if sum(n for n, (r, g, b) in colors if min(g, b) > 130 and r < 100) < 20:
+                return
+            dates = rgb.crop((0, h * 2 // 3, w, h)).getcolors(65536)
+            if not dates or sum(n for n, (r, g, b) in dates if g > 130 and max(r, b) < 100) < 20:
+                return
+            yield picture
+        return
+
+
 def remove_old_captions(anchor, anchors):
     for paragraph in list(evidence_paragraphs(anchor, anchors)):
         if paragraph is anchor or not is_picture_caption(block_text(paragraph)):
@@ -425,7 +483,8 @@ def prepare_evidence_spacing(document, anchor, anchors):
         following.getparent().remove(following)
         following = successor
     trim_trailing_whitespace(paragraph._p)
-    paragraph.add_run().add_break()
+    paragraph.paragraph_format.space_after = 0
+    paragraph.paragraph_format.keep_with_next = True
 
 
 def append_picture(document, anchor, path, domain, category, template):
@@ -453,6 +512,7 @@ def append_picture(document, anchor, path, domain, category, template):
         if properties is not None:
             paragraph._p.insert(0, deepcopy(properties))
     add_caption(paragraph, caption_text(domain, category), run_properties)
+    paragraph.paragraph_format.keep_together = True
     paragraph.paragraph_format.space_before = 0
     run = paragraph.add_run()
     if run_properties is not None:
@@ -518,11 +578,20 @@ def update_report(source, image_dir, apply, domains=()):
     added = 0
 
     # Refresh each evidence area as a whole using the current scan output.
+    tls_ids = {
+        picture_id(pic) for label, anchor, _ in points if label == OWASP_NAMES[2]
+        for pic in evidence_pictures(anchor, anchors)
+    }
     for label, anchor, categories in points:
         active = output_categories.intersection(categories)
         if not active:
             continue
-        for picture in list(evidence_pictures(anchor, anchors)):
+        pictures = list(evidence_pictures(anchor, anchors))
+        if label == OWASP_NAMES[0] and "TLS" in active:
+            pictures.extend(duplicate_tls_pictures(anchor, anchors, tls_ids))
+        if label in (OWASP_NAMES[1], OWASP_NAMES[3]) and "Certificate" in active:
+            pictures.extend(legacy_certificates(document, anchor, anchors))
+        for picture in pictures:
             for category in active:
                 templates.setdefault((label, category), picture_format(picture))
             print(f"  {'移除' if apply else '預計移除'} {label}：舊圖")

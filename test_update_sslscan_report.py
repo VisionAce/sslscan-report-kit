@@ -98,7 +98,8 @@ class FindingTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
             root = Path(tmp)
             (root / "Certificate").mkdir()
-            Image.new("RGB", (80, 50), "blue").save(root / "Certificate/site_Certificate.png")
+            (root / "scan_images.txt").write_text("01-site\n", encoding="utf-8")
+            Image.new("RGB", (80, 50), "blue").save(root / "Certificate/01-site_Certificate.png")
             doc = Document()
             table = doc.add_table(2, 1)
             table.cell(0, 0).text = "MASVS-NETWORK-2 Testing Endpoint Identity Verification"
