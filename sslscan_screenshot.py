@@ -510,13 +510,18 @@ def valid_excel_template(path: Path) -> bool:
     return True
 
 
-def browse_excel():
+def browse_reports(*, word=False):
     try:
         import tkinter as tk
         from tkinter import filedialog
         root = tk.Tk()
         try:
             root.withdraw()
+            if word:
+                return filedialog.askopenfilenames(
+                    parent=root, title="選擇 Word 報告（可多選）",
+                    filetypes=[("Word", "*.docx")],
+                )
             return filedialog.askopenfilename(
                 parent=root, title="選擇 Excel 範本",
                 filetypes=[("Excel", "*.xlsx *.xlsm")],
@@ -524,13 +529,15 @@ def browse_excel():
         finally:
             root.destroy()
     except Exception as exc:
-        print(f"[!] 無法開啟選檔視窗，請改用手動輸入路徑: {exc}")
+        print(f"[!] 無法開啟選檔視窗: {exc}")
         return ""
 
 
-def resolve_excel_template(specified_excel: str | None) -> Path | None:
+def resolve_excel_template(specified_excel: str | None, *, create_if_missing=False, reports=None) -> Path | None:
     if not EXCEL_SUPPORT:
         return None
+    if reports is None:
+        reports = []
     candidates = []
     if not specified_excel:
         candidates = sorted(
@@ -541,6 +548,9 @@ def resolve_excel_template(specified_excel: str | None) -> Path | None:
         if len(candidates) == 1:
             specified_excel = str(candidates.pop())
         elif not candidates:
+            if create_if_missing:
+                print("[*] 未找到 Excel 範本，自動建立新報表。")
+                return None
             print("[*] 當前資料夾沒有 Excel 範本。")
 
     raw = specified_excel
@@ -556,20 +566,37 @@ def resolve_excel_template(specified_excel: str | None) -> Path | None:
                     print(f"[!] 路徑無效: {exc}")
                 raw = None
 
-            print("\n[1] 開啟檔案選擇視窗\n[2] 手動輸入 Excel 路徑"
-                  "\n[3] 建立全新 Excel 報表\n[0] 結束程式")
-            choices = {str(i): str(p) for i, p in enumerate(candidates, 4)}
+            print("\n[1] 選擇 Excel 範本\n[2] 手動輸入 Excel 路徑"
+                  "\n[3] 建立全新 Excel 報表")
+            print("[4] 匯入 Word 報告並直接開始（可多選，略過 Excel）")
+            print("[0] 結束程式")
+            choices = {str(i): str(p) for i, p in enumerate(candidates, 5)}
             for number, path in choices.items():
                 print(f"[{number}] {Path(path).name}")
             choice = input("請輸入選項：").strip()
             if choice == "0":
                 raise SystemExit(0)
             if choice == "1":
-                raw = browse_excel()
+                raw = browse_reports()
             elif choice == "2":
                 raw = input("請輸入 Excel 路徑（直接按 Enter 返回）：")
             elif choice == "3":
                 print("[*] 將建立全新 Excel 報表。")
+                return None
+            elif choice == "4":
+                selected = browse_reports(word=True)
+                if not selected:
+                    continue
+                paths = [Path(name).resolve() for name in selected]
+                valid = [p for p in paths if p.is_file() and p.suffix.lower() == ".docx"
+                         and not p.name.startswith("~$")]
+                if not valid:
+                    print("[!] 未選取有效的 Word 報告。")
+                    continue
+                reports[:] = list(dict.fromkeys(valid))
+                print("[*] 本次略過 Excel，掃描後將處理以下 Word 報告。")
+                for report in reports:
+                    print(f"    {report}")
                 return None
             elif choice in choices:
                 raw = choices[choice]
@@ -693,7 +720,7 @@ def insert_all_domains_to_excel(
         print(f"\n[X] 產出 Excel 時發生錯誤: {e}")
 
 
-def parse_cli_args(args: list[str]) -> tuple[list[str], str | None]:
+def parse_cli_args(args: list[str]) -> tuple[list[str], str | None, bool]:
     excel_path = None
     domain_args = []
     domain_file = "domains.txt"
@@ -726,16 +753,29 @@ def parse_cli_args(args: list[str]) -> tuple[list[str], str | None]:
         else:
             domains = []
 
-    return domains, excel_path
+    use_word = not domain_args and Path(domain_file).resolve() == Path("domains.txt").resolve()
+    return domains, excel_path, use_word
 
 
 def main():
-    domains, specified_excel = parse_cli_args(sys.argv[1:])
+    domains, specified_excel, use_word = parse_cli_args(sys.argv[1:])
     if not domains:
         print("請在命令列輸入 Domain，或建立 domains.txt（每行一個 Domain）。")
         sys.exit(1)
 
-    template_path = resolve_excel_template(specified_excel)
+    reports = []
+    if use_word and any(Path.cwd().glob("*.docx")):
+        try:
+            from update_sslscan_report import discover_reports
+            reports = discover_reports()
+        except ImportError as exc:
+            print(f"[!] 無法載入 Word 貼圖功能，{exc}")
+    imported_reports = []
+    template_path = resolve_excel_template(
+        specified_excel, create_if_missing=bool(reports), reports=imported_reports
+    )
+    if imported_reports:
+        reports = imported_reports
 
     for category in CATEGORIES:
         (OUTPUT_ROOT / category).mkdir(parents=True, exist_ok=True)
@@ -788,8 +828,9 @@ def main():
             print(f"    [X] 處理 {domain} 時發生異常: {e}")
             audit_failures[domain] = [f"[(0) 執行異常] {e}"]
 
-    print("\n[*] 正在將本次掃描的網域截圖貼入 Excel 素材同列...")
-    insert_all_domains_to_excel(all_domain_images, template_path)
+    if not imported_reports:
+        print("\n[*] 正在將本次掃描的網域截圖貼入 Excel 素材同列...")
+        insert_all_domains_to_excel(all_domain_images, template_path)
 
     report_path = (OUTPUT_ROOT / "failed_audit_report.txt").resolve()
     if audit_failures:
@@ -805,6 +846,16 @@ def main():
         if report_path.exists():
             report_path.unlink()
         print("\n[+] 全部掃描結束，所有網域皆成功連線且通過資安稽核基準！")
+
+
+    if reports and all_domain_images:
+        print("\n[*] 正在更新 Word 報告...")
+        try:
+            from update_sslscan_report import auto_update_reports
+        except ImportError as exc:
+            print(f"[!] 無法載入 Word 貼圖功能，{exc}")
+            return
+        auto_update_reports(reports, OUTPUT_ROOT, [domain for domain, _ in all_domain_images])
 
 
 if __name__ == "__main__":

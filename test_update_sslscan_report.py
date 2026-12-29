@@ -94,6 +94,36 @@ class FindingTests(unittest.TestCase):
             self.assertIsNone(update_report(path, Path(tmp), True))
             self.assertEqual(list(Path(tmp).glob("*.docx")), [path])
 
+    def test_mas_pagination_after_refresh(self):
+        self.check_pagination("4.1.2.4.1", "(1)僅採用 TLS 1.2（含）以上版本加密協定傳輸資料", "TLS")
+
+    def test_insurance_pagination_after_refresh(self):
+        self.check_pagination("憑證驗證機制", "1.憑證已被註銷且不在有效期間內。(Fail)", "Certificate")
+
+    def check_pagination(self, heading, description, category):
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            root = Path(tmp)
+            (root / category).mkdir()
+            Image.new("RGB", (80, 50)).save(root / category / f"01-site_{category}.png")
+            doc = Document()
+            doc.add_paragraph(heading)
+            fmt = doc.add_paragraph(description).paragraph_format
+            fmt.keep_with_next = fmt.keep_together = True
+            source = root / "sample.docx"
+            doc.save(source)
+            for _ in range(2):
+                self.assertTrue(update_report(source, root, True))
+                source = source.with_name(source.stem + UPDATED_SUFFIX + ".docx")
+                result = Document(source)
+                self.assertEqual(len(result.inline_shapes), 1)
+                self.assert_pagination_off(result.paragraphs[1:3])
+
+    def assert_pagination_off(self, paragraphs):
+        self.assertEqual(len(paragraphs), 2)
+        for paragraph in paragraphs:
+            self.assertIs(paragraph.paragraph_format.keep_with_next, False)
+            self.assertIs(paragraph.paragraph_format.keep_together, False)
+
     def test_owasp_shared_cell(self):
         with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
             root = Path(tmp)
@@ -119,5 +149,6 @@ class FindingTests(unittest.TestCase):
                 result = Document(source)
                 self.assertEqual(len(result.inline_shapes), 2)
                 self.assertIn("site (Certificate)", result.tables[0].cell(1, 0).text)
+                self.assert_pagination_off(result.tables[0].cell(1, 0).paragraphs[:2])
                 rid = result.element.body.xpath(".//a:blip/@r:embed")[-1]
                 self.assertEqual(result.part.related_parts[rid].blob, image.getvalue())

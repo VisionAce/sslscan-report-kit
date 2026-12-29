@@ -120,8 +120,9 @@ def split_items(paragraph):
                 pending_break = None
 
 
-def scoped_points(label, paragraphs):
-    candidates = []
+def scoped_points(label, paragraphs, candidates=None):
+    if candidates is None:
+        candidates = []
     for paragraph in paragraphs:
         candidates.append(paragraph)
         text = block_text(paragraph)
@@ -184,7 +185,7 @@ def scoped_points(label, paragraphs):
         yield label, anchor, (kind,)
 
 
-def report_points(document):
+def report_points(document, scopes=None):
     body = document.element.body
     section = None
     groups = []
@@ -243,7 +244,10 @@ def report_points(document):
                 groups.append((section, paragraphs))
     found = {}
     for label, paragraphs in groups:
-        for point in scoped_points(label, paragraphs):
+        candidates = []
+        for point in scoped_points(label, paragraphs, candidates):
+            if scopes is not None:
+                scopes[point[1]] = candidates
             found.setdefault((label, point[2]), []).append(point)
     for (label, kinds), matches in found.items():
         if len(matches) == 1:
@@ -473,6 +477,41 @@ def is_blank_paragraph(paragraph):
     )
 
 
+def compact_picture_spacing(document, paragraphs):
+    """Keep one line break within a paragraph and none at a paragraph boundary."""
+    previous = None
+    blanks = []
+    for p in paragraphs:
+        if p.getparent() is None:
+            continue
+        if previous is not None and p.getprevious() is not (blanks[-1] if blanks else previous):
+            previous = None
+            blanks.clear()
+        if is_blank_paragraph(p):
+            blanks.append(p)
+            continue
+        breaks = []
+        has_text = False
+        for node in p.xpath("./w:r/*"):
+            if is_trailing_whitespace(node):
+                if node.tag in (qn("w:br"), qn("w:cr")):
+                    breaks.append(node)
+                continue
+            if node.tag == qn("w:drawing") and EMBEDDED_PICTURES(node):
+                if not has_text and previous is not None and block_text(previous):
+                    for blank in blanks:
+                        blank.getparent().remove(blank)
+                    trim_trailing_whitespace(previous)
+                    Paragraph(previous, document).paragraph_format.space_after = 0
+                    Paragraph(p, document).paragraph_format.space_before = 0
+                for br in breaks[int(has_text):]:
+                    br.getparent().remove(br)
+            has_text = True
+            breaks.clear()
+        previous = p
+        blanks.clear()
+
+
 def prepare_evidence_spacing(document, anchor, anchors):
     paragraph = Paragraph(anchor, document)
     following = anchor.getnext()
@@ -484,7 +523,8 @@ def prepare_evidence_spacing(document, anchor, anchors):
         following = successor
     trim_trailing_whitespace(paragraph._p)
     paragraph.paragraph_format.space_after = 0
-    paragraph.paragraph_format.keep_with_next = True
+    paragraph.paragraph_format.keep_with_next = False
+    paragraph.paragraph_format.keep_together = False
 
 
 def append_picture(document, anchor, path, domain, category, template):
@@ -512,7 +552,6 @@ def append_picture(document, anchor, path, domain, category, template):
         if properties is not None:
             paragraph._p.insert(0, deepcopy(properties))
     add_caption(paragraph, caption_text(domain, category), run_properties)
-    paragraph.paragraph_format.keep_together = True
     paragraph.paragraph_format.space_before = 0
     run = paragraph.add_run()
     if run_properties is not None:
@@ -565,7 +604,8 @@ def update_report(source, image_dir, apply, domains=()):
     ):
         print(f"略過已棄用的 MAS 3.2：{source.name}")
         return None
-    points = list(report_points(document))
+    scopes = {}
+    points = list(report_points(document, scopes))
     if not points:
         print(f"未找到可唯一定位的檢測說明：{source.name}")
         return None
@@ -578,6 +618,7 @@ def update_report(source, image_dir, apply, domains=()):
     added = 0
 
     # Refresh each evidence area as a whole using the current scan output.
+    active_scopes = {}
     tls_ids = {
         picture_id(pic) for label, anchor, _ in points if label == OWASP_NAMES[2]
         for pic in evidence_pictures(anchor, anchors)
@@ -601,6 +642,12 @@ def update_report(source, image_dir, apply, domains=()):
         if apply:
             remove_old_captions(anchor, anchors)
             prepare_evidence_spacing(document, anchor, anchors)
+            scope = scopes[anchor]
+            active_scopes[scope[0]] = scope
+
+    # Removing duplicate screenshots can leave breaks before the retained image.
+    for paragraphs in active_scopes.values():
+        compact_picture_spacing(document, paragraphs)
 
     for label, anchor, categories in points:
         cursor = anchor
@@ -632,6 +679,57 @@ def update_report(source, image_dir, apply, domains=()):
     return True if added else None
 
 
+def discover_reports():
+    return sorted(
+        path for path in Path.cwd().glob("*.docx")
+        if path.is_file() and not path.name.startswith("~$")
+        and not re.search(rf"{UPDATED_SUFFIX}(?:_\d+)?$", path.stem)
+    )
+
+
+def auto_update_reports(reports, image_dir, domains):
+    from zipfile import BadZipFile
+    from docx.opc.exceptions import PackageNotFoundError
+
+    texts = {}
+    mas, masvs, top10 = set(), set(), set()
+    for source in reports:
+        try:
+            document = Document(source)
+            body = document.element.body
+            text = source.stem + "\n" + "\n".join(block_text(p) for p in body.xpath(".//w:p"))
+            texts[source] = text
+            labels = {label for label, _, _ in report_points(document)}
+            if labels.intersection(MAS_SECTIONS):
+                mas.add(source)
+            if labels.intersection(OWASP_NAMES):
+                masvs.add(source)
+            if labels.intersection({"M5", "M10"}):
+                top10.add(source)
+        except (OSError, ValueError, KeyError, BadZipFile, PackageNotFoundError, etree.XMLSyntaxError) as exc:
+            print(f"無法讀取 {source.name}，{exc}")
+
+    groups = [group for group in (mas, masvs, top10) if group]
+    shared = mas | masvs | top10
+    if not mas or len(groups) < 2 or len(shared) != len(groups) or any(len(g) != 1 for g in groups):
+        shared.clear()
+    for source, text in texts.items():
+        try:
+            selected = domains
+            if len(reports) > 1 and source not in shared:
+                selected = [
+                    domain for domain in domains
+                    if re.search(r"(?<![a-z0-9.-])" + re.escape(domain) + r"(?![a-z0-9-]|\.[a-z0-9])",
+                                 text, re.I)
+                ]
+                if not selected:
+                    print(f"略過 {source.name}，找不到對應網域。")
+                    continue
+            update_report(source, image_dir, True, [sanitize_filename(d) for d in selected])
+        except (OSError, ValueError, KeyError, BadZipFile, PackageNotFoundError, etree.XMLSyntaxError) as exc:
+            print(f"無法更新 {source.name}，{exc}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="預覽或整批重貼 Word 報告的 sslscan 圖片。")
     parser.add_argument("reports", type=Path, nargs="*", help="Word 報告檔案，省略時搜尋目前資料夾")
@@ -639,13 +737,7 @@ def main():
     parser.add_argument("--domain", action="append", default=[], help="篩選要重貼的輸出圖，可重複使用")
     parser.add_argument("--apply", action="store_true", help="另存更新後的副本，預設只預覽")
     args = parser.parse_args()
-    reports = args.reports or sorted(
-        path
-        for path in Path.cwd().glob("*.docx")
-        if path.is_file()
-        and not path.name.startswith("~$")
-        and not re.search(rf"{UPDATED_SUFFIX}(?:_\d+)?$", path.stem)
-    )
+    reports = args.reports or discover_reports()
     if not reports:
         parser.exit(1, "目前資料夾沒有可檢查的 Word 報告。\n")
     try:
