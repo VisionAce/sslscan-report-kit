@@ -46,6 +46,23 @@ def normalize(text):
 
 NUMBER = r"(?:\([1-9]\)|[1-9][.、])"
 INSURANCE = "憑證驗證機制"
+CERTIFICATE_EXPIRATION = re.compile(r"失效|到期|過期|逾期|有效期(?:間)?之外")
+CERTIFICATE_VALIDITY = re.compile(
+    r"有效(?:性|期|日|時間)|效期|註銷|撤銷|"
+    r"主體(?:名稱|別名|替代名稱)|網域名稱|主機名稱|notvalid(?:before|after)"
+)
+CERTIFICATE_ISSUER = re.compile(
+    r"簽發|核發|頒發|簽署機構|發證機構|認證機構|憑證機構|"
+    r"憑證授權中心|憑證鏈|信任鏈|certificateauthority|issuer"
+)
+MAS_CERTIFICATE_FEATURES = {
+    "4.1.4.2.2": (CERTIFICATE_VALIDITY, CERTIFICATE_EXPIRATION),
+    "4.1.4.2.3": (CERTIFICATE_ISSUER, CERTIFICATE_EXPIRATION),
+}
+MAS_REPORT_FIELD = re.compile(
+    r"^(檢測(?:分類|基準|結果|工具|說明|紀錄)|建議修補方式|修補建議|風險說明)(?::|$)"
+)
+CERTIFICATE_PINNING = re.compile(r"憑證(?:綁定|固定|釘選|鎖定)|certificatepinning")
 
 
 def description(text):
@@ -53,10 +70,16 @@ def description(text):
     return re.sub("^" + NUMBER, "", text)
 
 
-def classify(text):
+def classify(text, section=None):
     """Match a finding, never a keyword buried in a recommendation."""
     t = description(text)
     if re.match(r"(?:建議|修補|風險|不適用|n/?a)", t) or "憑證綁定" in t:
+        return None
+    if section in MAS_CERTIFICATE_FEATURES:
+        if "憑證" in t and not CERTIFICATE_PINNING.search(t) and any(
+            feature.search(t) for feature in MAS_CERTIFICATE_FEATURES[section]
+        ):
+            return "Certificate"
         return None
     if re.match(r"(?:行動應用程式)?(?:未?僅?採用|支援|通訊協定低於)tls1\.\d", t):
         return "TLS"
@@ -123,13 +146,23 @@ def split_items(paragraph):
 def scoped_points(label, paragraphs, candidates=None):
     if candidates is None:
         candidates = []
+    mas_certificate = label in MAS_CERTIFICATE_FEATURES
+    # Some older reports have finding paragraphs directly under the section heading.
+    in_findings = not mas_certificate or not any(
+        MAS_REPORT_FIELD.match(normalize(block_text(paragraph))) for paragraph in paragraphs
+    )
     for paragraph in paragraphs:
-        candidates.append(paragraph)
         text = block_text(paragraph)
+        raw = normalize(text)
+        if mas_certificate and (field := MAS_REPORT_FIELD.match(raw)):
+            in_findings = field[1] in ("檢測說明", "檢測紀錄")
+        if not in_findings:
+            continue
+        candidates.append(paragraph)
         if (
             text
             and not is_picture_caption(text)
-            and (classify(text) or re.search(NUMBER, normalize(text)) or "憑證綁定" in text)
+            and (classify(raw, label) or re.search(NUMBER, raw) or CERTIFICATE_PINNING.search(raw))
         ):
             candidates.extend(split_items(paragraph))
     in_repair = False
@@ -143,7 +176,7 @@ def scoped_points(label, paragraphs, candidates=None):
         if in_repair:
             continue
         t = description(raw)
-        kind = classify(raw)
+        kind = classify(raw, label)
         if not kind:
             continue
         if label == "M10" and not (
@@ -156,11 +189,9 @@ def scoped_points(label, paragraphs, candidates=None):
             t.startswith(("伺服器憑證", "使用rc4", "未使用rc4", "使用3des", "未使用3des")) or kind == "TLS"
         ):
             continue
-        if label in (INSURANCE, "4.1.4.2.2", OWASP_NAMES[1], OWASP_NAMES[3]):
+        if label in (INSURANCE, OWASP_NAMES[1], OWASP_NAMES[3]):
             if not t.startswith("憑證") or kind != "Certificate":
                 continue
-        if label == "4.1.4.2.3" and not t.startswith("系統使用之憑證"):
-            continue
         if label == OWASP_NAMES[2] and kind != "TLS":
             continue
         anchor = paragraph
@@ -228,7 +259,9 @@ def report_points(document, scopes=None):
         for cell in cells:
             content = normalize(block_text(cell))
             paragraphs = cell.xpath("./w:p")
-            if section in ("M5", "M10") and (len(cells) == 1 or content.startswith("檢測說明:")):
+            if section in MAS_CERTIFICATE_FEATURES and content.startswith(("檢測說明:", "檢測紀錄:")):
+                groups.append((section, paragraphs))
+            elif section in ("M5", "M10") and (len(cells) == 1 or content.startswith("檢測說明:")):
                 if section != "M10" or "金鑰有效長度" in content:
                     groups.append((section, paragraphs))
             elif len(cells) == 1 and "伺服器憑證" in content and "加密器" in content and "tls1." in content:

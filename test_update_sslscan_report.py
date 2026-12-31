@@ -7,7 +7,14 @@ from tempfile import TemporaryDirectory
 from docx import Document
 from PIL import Image
 
-from update_sslscan_report import report_points, update_report, UPDATED_SUFFIX
+from update_sslscan_report import (
+    EMBEDDED_PICTURES,
+    evidence_pictures,
+    picture_id,
+    report_points,
+    update_report,
+    UPDATED_SUFFIX,
+)
 
 
 def kinds(doc):
@@ -65,6 +72,62 @@ class FindingTests(unittest.TestCase):
         doc.add_paragraph("1.憑證已被註銷且不在有效期間內。(Fail)")
         doc.add_paragraph("2.App未實作憑證綁定")
         self.assertEqual(kinds(doc), ["Certificate"])
+
+    def test_mas_certificate_features_and_pinning_evidence(self):
+        for issuer_finding in (
+            "測試環境的連線憑證過期。",
+            "本次檢測發現伺服器憑證已逾期，故不符合檢測基準。",
+            "經確認，TWCA 核發本系統的伺服器憑證。",
+        ):
+            with self.subTest(issuer_finding=issuer_finding), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                category = root / "Certificate"
+                category.mkdir()
+                replacement = category / "01-site_Certificate.png"
+                Image.new("RGB", (80, 50), "blue").save(replacement)
+                old_certificate = BytesIO()
+                Image.new("RGB", (80, 50), "red").save(old_certificate, format="PNG")
+                pinning_evidence = BytesIO()
+                Image.new("RGB", (80, 50), "green").save(pinning_evidence, format="PNG")
+
+                doc = Document()
+                doc.add_paragraph("4.1.4.2.2 憑證有效性")
+                doc.add_paragraph("檢測基準：確認伺服器憑證的效期")
+                doc.add_paragraph("檢測說明：")
+                doc.add_paragraph("（1）本次確認憑證於有效期間之外。")
+                mixed = doc.add_paragraph().add_run()
+                mixed.add_picture(old_certificate)
+                mixed.add_break()
+                pinning_text = "（2）Certificate Pinning 驗證使用的憑證仍在有效期間內。"
+                mixed.add_text(pinning_text)
+                mixed.add_break()
+                mixed.add_picture(pinning_evidence)
+
+                doc.add_paragraph("4.1.4.2.3 憑證簽發機構")
+                doc.add_paragraph("檢測基準：確認伺服器憑證的簽發者")
+                doc.add_paragraph("檢測說明：" + issuer_finding).add_run().add_picture(old_certificate)
+                doc.add_paragraph("建議修補方式：")
+                doc.add_paragraph("（1）更換憑證以避免過期。")
+                doc.add_paragraph("4.1.4.2.4 其他檢查")
+                doc.add_paragraph(issuer_finding)
+                source = root / "sample.docx"
+                doc.save(source)
+
+                with redirect_stdout(StringIO()):
+                    self.assertTrue(update_report(source, root, True))
+                result = Document(source.with_stem(source.stem + UPDATED_SUFFIX))
+                points = list(report_points(result))
+                self.assertEqual([label for label, _, _ in points], ["4.1.4.2.2", "4.1.4.2.3"])
+                anchors = {anchor for _, anchor, _ in points}
+                for _, anchor, categories in points:
+                    self.assertEqual(categories, ("Certificate",))
+                    picture, = evidence_pictures(anchor, anchors)
+                    self.assertEqual(result.part.related_parts[picture_id(picture)].blob, replacement.read_bytes())
+
+                pinning = next(p for p in result.paragraphs if p.text == pinning_text + "\n")
+                picture, = EMBEDDED_PICTURES(pinning._p)
+                self.assertEqual(result.part.related_parts[picture_id(picture)].blob, pinning_evidence.getvalue())
+                self.assertEqual(len(result.inline_shapes), 3)
 
     def test_ambiguous(self):
         doc = Document()
